@@ -1,0 +1,300 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import os
+import pymysql
+from werkzeug.security import generate_password_hash
+
+# 数据库连接配置
+config = {
+    'host': 'localhost',
+    'port': 3306,
+    'user': 'root',
+    'password': 'xyk150452',
+    'database': 'wuxia_novel_platform',
+    'charset': 'utf8mb4'
+}
+
+def read_novel_file(file_path):
+    """读取小说文件内容，支持多种编码"""
+    try:
+        encodings = ['utf-8', 'gbk', 'gb2312', 'big5', 'ansi']
+        for encoding in encodings:
+            try:
+                with open(file_path, 'r', encoding=encoding) as f:
+                    content = f.read()
+                if content and len(content) > 1000:
+                    return content
+            except UnicodeDecodeError:
+                continue
+        return None
+    except Exception as e:
+        print(f"读取文件失败 {file_path}: {e}")
+        return None
+
+def smart_chapter_split(content, novel_title):
+    """智能章节分割"""
+    chapters = []
+    
+    # 章节标题模式
+    chapter_patterns = [
+        r'第[一二三四五六七八九十百千万零0-9]+回[^\n]*\n',
+        r'第[一二三四五六七八九十百千万零0-9]+章[^\n]*\n',
+        r'第[一二三四五六七八九十百千万零0-9]+节[^\n]*\n',
+        r'第[一二三四五六七八九十百千万零0-9]+集[^\n]*\n',
+        r'[一二三四五六七八九十百千万零0-9]+、[^\n]*\n',
+        r'[一二三四五六七八九十百千万零0-9]+\s*[、\.][^\n]*\n',
+        r'Chapter\s*[一二三四五六七八九十百千万零0-9]+[^\n]*\n',
+        r'第[0-9]+回[^\n]*\n',
+        r'第[0-9]+章[^\n]*\n',
+        r'第[0-9]+节[^\n]*\n',
+        r'楔子[^\n]*\n',
+        r'引子[^\n]*\n',
+        r'序[^\n]*\n',
+        r'前言[^\n]*\n',
+        r'后记[^\n]*\n',
+        r'尾声[^\n]*\n'
+    ]
+    
+    # 尝试每种模式
+    for pattern in chapter_patterns:
+        matches = list(re.finditer(pattern, content, re.IGNORECASE | re.MULTILINE))
+        if len(matches) >= 3:
+            chapters_data = []
+            for i, match in enumerate(matches):
+                start = match.start()
+                end = matches[i + 1].start() if i + 1 < len(matches) else len(content)
+                
+                chapter_title = match.group().strip()
+                chapter_content = content[start:end].strip()
+                
+                # 清理章节标题
+                chapter_title = re.sub(r'[=\-\s]+', '', chapter_title)
+                chapter_title = chapter_title[:50]
+                
+                if len(chapter_content) > 200:
+                    chapters_data.append({
+                        'title': chapter_title,
+                        'content': chapter_content
+                    })
+            
+            if chapters_data:
+                return chapters_data
+    
+    # 按段落分割
+    paragraphs = [p.strip() for p in content.split('\n\n') if p.strip()]
+    if len(paragraphs) > 20:
+        chapter_size = 15
+        for i in range(0, len(paragraphs), chapter_size):
+            chapter_paragraphs = paragraphs[i:i + chapter_size]
+            chapter_content = '\n\n'.join(chapter_paragraphs)
+            
+            if chapter_content:
+                chapters.append({
+                    'title': f'第{i//chapter_size + 1}部分',
+                    'content': chapter_content
+                })
+        
+        if chapters:
+            return chapters
+    
+    # 整本书作为一章
+    if content.strip():
+        chapters.append({
+            'title': '全文',
+            'content': content.strip()
+        })
+    
+    return chapters
+
+def delete_specified_novels():
+    """删除指定的小说"""
+    try:
+        connection = pymysql.connect(**config)
+        cursor = connection.cursor()
+        
+        # 要删除的小说标题
+        titles_to_delete = [
+            '01剑气长江', '02江山如画', '03两广豪杰',
+            '01温柔一刀', '02一怒拔剑', '03惊艳一枪',
+            '02', '03', '三国演义全集01', '三国演义全集02', '三国演义全集03'
+        ]
+        
+        print("正在删除指定小说...")
+        deleted_count = 0
+        
+        for title in titles_to_delete:
+            # 查找小说ID
+            cursor.execute("SELECT id FROM novel WHERE title = %s", (title,))
+            result = cursor.fetchone()
+            
+            if result:
+                novel_id = result[0]
+                
+                # 删除相关章节
+                cursor.execute("DELETE FROM chapter WHERE novel_id = %s", (novel_id,))
+                chapter_count = cursor.rowcount
+                
+                # 删除阅读记录
+                cursor.execute("DELETE FROM read_record WHERE novel_id = %s", (novel_id,))
+                
+                # 删除收藏记录
+                cursor.execute("DELETE FROM collection WHERE novel_id = %s", (novel_id,))
+                
+                # 删除小说
+                cursor.execute("DELETE FROM novel WHERE id = %s", (novel_id,))
+                
+                print(f"  ✓ 删除：{title} (含{chapter_count}章)")
+                deleted_count += 1
+        
+        connection.commit()
+        print(f"✅ 共删除 {deleted_count} 本小说")
+        
+        cursor.close()
+        connection.close()
+        
+    except Exception as e:
+        print(f"删除失败: {e}")
+
+def import_four_classics():
+    """导入四大名著"""
+    base_path = "四大名著TXT全集精美电子书"
+    
+    # 四大名著配置
+    classics = [
+        {
+            'folder': '三国演义全集txt',
+            'author': '罗贯中',
+            'category': '古典名著',
+            'title_prefix': '三国演义'
+        },
+        {
+            'folder': '水浒传全集txt',
+            'author': '施耐庵',
+            'category': '古典名著',
+            'title_prefix': '水浒传'
+        },
+        {
+            'folder': '红楼梦全集txt',
+            'author': '曹雪芹',
+            'category': '古典名著',
+            'title_prefix': '红楼梦'
+        },
+        {
+            'folder': '西游记全集txt',
+            'author': '吴承恩',
+            'category': '古典名著',
+            'title_prefix': '西游记'
+        }
+    ]
+    
+    try:
+        connection = pymysql.connect(**config)
+        cursor = connection.cursor()
+        
+        total_imported = 0
+        
+        for classic in classics:
+            classic_path = os.path.join(base_path, classic['folder'])
+            
+            if not os.path.exists(classic_path):
+                print(f"路径不存在: {classic_path}")
+                continue
+            
+            print(f"\n正在导入 {classic['title_prefix']}...")
+            
+            # 查找所有txt文件
+            txt_files = []
+            for file in os.listdir(classic_path):
+                if file.lower().endswith('.txt'):
+                    txt_files.append(os.path.join(classic_path, file))
+            
+            # 按文件名排序
+            txt_files.sort()
+            
+            for file_path in txt_files:
+                filename = os.path.basename(file_path)
+                title = classic['title_prefix']
+                
+                # 如果有多个文件，添加标识
+                if len(txt_files) > 1:
+                    file_num = filename.replace('.txt', '').replace(classic['title_prefix'], '').replace('全集', '')
+                    if file_num:
+                        title += f" {file_num}"
+                
+                # 检查是否已存在
+                cursor.execute("SELECT id FROM novel WHERE title = %s", (title,))
+                if cursor.fetchone():
+                    print(f"  跳过（已存在）：{title}")
+                    continue
+                
+                # 读取文件内容
+                content = read_novel_file(file_path)
+                if not content:
+                    print(f"  ❌ 无法读取：{filename}")
+                    continue
+                
+                print(f"  📖 正在处理：{title}")
+                
+                # 分割章节
+                chapters = smart_chapter_split(content, title)
+                if not chapters:
+                    print(f"  ❌ 无法分割章节：{title}")
+                    continue
+                
+                # 插入小说
+                intro = content[:400] + "..." if len(content) > 400 else content
+                cursor.execute("""
+                    INSERT INTO novel (title, author, intro, category, read_count) 
+                    VALUES (%s, %s, %s, %s, %s)
+                """, (title, classic['author'], intro, classic['category'], 0))
+                
+                novel_id = cursor.lastrowid
+                
+                # 插入章节
+                imported_chapters = 0
+                for i, chapter in enumerate(chapters, 1):
+                    if len(chapter['content']) > 100:
+                        cursor.execute("""
+                            INSERT INTO chapter (novel_id, chapter_name, content, order_num) 
+                            VALUES (%s, %s, %s, %s)
+                        """, (novel_id, chapter['title'], chapter['content'], i))
+                        imported_chapters += 1
+                
+                print(f"    ✓ 导入成功，共 {imported_chapters} 章")
+                total_imported += 1
+            
+            connection.commit()
+        
+        print(f"\n🎉 四大名著导入完成！共导入 {total_imported} 本小说")
+        
+        # 统计信息
+        cursor.execute("SELECT COUNT(*) FROM novel")
+        novel_count = cursor.fetchone()[0]
+        
+        cursor.execute("SELECT COUNT(*) FROM chapter")
+        chapter_count = cursor.fetchone()[0]
+        
+        print(f"📊 数据库统计：{novel_count} 本小说，{chapter_count} 个章节")
+        
+        cursor.close()
+        connection.close()
+        
+    except Exception as e:
+        print(f"导入失败: {e}")
+
+def main():
+    """主函数"""
+    print("🚀 开始更新图书库...")
+    
+    # 删除指定小说
+    delete_specified_novels()
+    
+    # 导入四大名著
+    import_four_classics()
+    
+    print("\n✅ 图书库更新完成！")
+
+if __name__ == '__main__':
+    import re
+    main()
